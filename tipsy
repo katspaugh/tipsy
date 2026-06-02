@@ -1,0 +1,186 @@
+#!/bin/sh
+# tipsy — LLM tip of the day for your shell
+set -u
+
+SELF=$0
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tipsy"
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tipsy/config"
+TIP_FILE="$STATE_DIR/current-tip"
+LOG_FILE="$STATE_DIR/tips.log"
+LOCK_DIR="$STATE_DIR/lock"
+ERR_FILE="$STATE_DIR/error.log"
+
+# Defaults, overridable in $CONFIG_FILE (sourced as sh).
+TIPSY_LLM="claude -p --model haiku"
+TIPSY_MAX_AGE_HOURS=20
+
+# shellcheck disable=SC1090
+[ -r "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+usage() {
+  cat <<'EOF'
+usage: tipsy [subcommand]
+
+  show       print the cached tip; refresh in background if stale (default)
+  generate   generate a new tip now (foreground)
+  hook SHELL print the init snippet for fish, zsh, or bash
+  log        print past tips with dates
+EOF
+}
+
+cmd_hook() {
+  case "${1:-}" in
+    fish)
+      cat <<'EOF'
+function fish_greeting
+    command -q tipsy; and tipsy
+end
+EOF
+      ;;
+    zsh|bash)
+      cat <<'EOF'
+# tipsy — tip of the day (interactive shells only)
+if [ -t 1 ] && command -v tipsy >/dev/null 2>&1; then
+    tipsy
+fi
+EOF
+      ;;
+    *)
+      echo "usage: tipsy hook fish|zsh|bash" >&2
+      exit 2
+      ;;
+  esac
+}
+
+# mtime in epoch seconds; GNU stat first (-c is invalid on BSD and fails
+# cleanly), BSD/macOS fallback (-f %m). Order matters: GNU's -f means
+# --file-system and would succeed with garbage.
+file_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
+}
+
+tip_is_fresh() {
+  [ -f "$TIP_FILE" ] || return 1
+  mtime=$(file_mtime "$TIP_FILE") || return 1
+  [ $(( $(date +%s) - mtime )) -lt $(( TIPSY_MAX_AGE_HOURS * 3600 )) ]
+}
+
+acquire_lock() {
+  mkdir "$LOCK_DIR" 2>/dev/null && return 0
+  lock_mtime=$(file_mtime "$LOCK_DIR") || return 1
+  if [ $(( $(date +%s) - lock_mtime )) -gt 600 ]; then
+    # Stale lock from a crashed run: reclaim it.
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    mkdir "$LOCK_DIR" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+release_lock() {
+  rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+# All context gathering is best-effort: any missing source is skipped.
+gather_system() {
+  uname -sm 2>/dev/null || true
+  sw_vers -productVersion 2>/dev/null || true
+  printf 'TERM_PROGRAM=%s\n' "${TERM_PROGRAM:-unknown}"
+}
+
+gather_tools() {
+  {
+    brew list --formula 2>/dev/null || true
+    brew list --cask 2>/dev/null || true
+    ls "$HOME/.local/bin" 2>/dev/null || true
+  } | sort -u
+}
+
+gather_shell_config() {
+  case "${SHELL:-}" in
+    */fish)
+      fish -c 'alias; abbr --show' 2>/dev/null || true ;;
+    */zsh)
+      grep -hE '^[[:space:]]*(alias |function |[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\))' \
+        "$HOME/.zshrc" 2>/dev/null || true ;;
+    */bash)
+      grep -hE '^[[:space:]]*(alias |function |[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\))' \
+        "$HOME/.bashrc" "$HOME/.bash_aliases" 2>/dev/null || true ;;
+  esac
+}
+
+build_prompt() {
+  cat <<'EOF'
+You are tipsy, a shell tip-of-the-day generator. Produce exactly ONE concise,
+actionable tip for a power user of the environment described below: a CLI tool
+worth installing, a useful flag or subcommand of a tool they already have, an
+alias or function worth adding, or a workflow trick.
+
+Rules:
+- 1-4 lines of plain text, at most one short command snippet.
+- Do NOT suggest installing anything already in the installed-tools list.
+- Do NOT recreate any existing alias or function.
+- Do NOT repeat any past tip listed below.
+- No preamble, no markdown headings: the output is printed verbatim in a terminal.
+EOF
+  echo
+  echo "## System"
+  gather_system
+  echo
+  echo "## Installed tools"
+  gather_tools
+  echo
+  echo "## Existing aliases and functions"
+  gather_shell_config
+  echo
+  echo "## Past tips (never repeat these)"
+  if [ -s "$LOG_FILE" ]; then cat "$LOG_FILE"; else echo "(none)"; fi
+}
+
+cmd_generate() {
+  mkdir -p "$STATE_DIR"
+  acquire_lock || exit 0
+  trap 'release_lock' EXIT INT TERM
+  prompt=$(build_prompt)
+  if output=$(printf '%s\n' "$prompt" | sh -c "$TIPSY_LLM" 2>"$ERR_FILE") \
+     && [ -n "$output" ]; then
+    printf '%s\n' "$output" > "$TIP_FILE.tmp"
+    mv "$TIP_FILE.tmp" "$TIP_FILE"
+    printf '%s\t%s\n' "$(date +%Y-%m-%d)" \
+      "$(printf '%s' "$output" | tr '\n' ' ')" >> "$LOG_FILE"
+  else
+    echo "tipsy: generation failed ($(date))" >> "$ERR_FILE"
+    exit 1
+  fi
+}
+
+cmd_log() {
+  if [ -s "$LOG_FILE" ]; then
+    cat "$LOG_FILE"
+  else
+    echo "tipsy: no tips yet"
+  fi
+}
+
+cmd_show() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  if [ -f "$TIP_FILE" ]; then
+    cat "$TIP_FILE" 2>/dev/null || true
+  else
+    echo "tipsy: your first tip is brewing — check back in your next shell."
+  fi
+  if ! tip_is_fresh && [ ! -d "$LOCK_DIR" ]; then
+    # Detach so the shell never waits on generation.
+    ( nohup "$SELF" generate >/dev/null 2>&1 & )
+  fi
+  exit 0
+}
+
+case "${1:-show}" in
+  -h|--help) usage; exit 0 ;;
+  show) cmd_show ;;
+  generate) cmd_generate ;;
+  hook) shift; cmd_hook "${1:-}" ;;
+  log) cmd_log ;;
+  *) usage >&2; exit 2 ;;
+esac
